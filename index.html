@@ -83,6 +83,17 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .nav button{width:100%;padding:7px 11px;border-radius:7px;font-size:13px;font-weight:600;color:var(--muted);text-align:left;transition:.18s;white-space:nowrap}
 .nav button:hover{color:var(--text);background:var(--hover)}
 .nav button.active{background:var(--accent);color:#fff}
+.nav-sep{height:1px;background:var(--border);margin:3px 2px}
+.nav button.nav-sync{display:flex;align-items:center;gap:7px}
+.sync-dot{width:6px;height:6px;border-radius:50%;background:#cbd5e1;flex:0 0 auto;transition:background .2s}
+.sync-dot[data-s="ok"]{background:#22c55e}
+.sync-dot[data-s="syncing"]{background:#f59e0b;animation:syncpulse 1s ease-in-out infinite}
+.sync-dot[data-s="error"]{background:#ef4444}
+@keyframes syncpulse{0%,100%{opacity:1}50%{opacity:.28}}
+.sync-state{font-size:12.5px;line-height:1.5;padding:9px 11px;border-radius:9px;background:var(--accent-soft);color:var(--accent-text);border:1px solid var(--border)}
+.sync-state.err{background:#fef2f2;color:#b91c1c;border-color:#fecaca}
+.sync-help{font-size:11.5px;line-height:1.55;color:var(--muted);margin:0}
+.sync-help code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;background:var(--hover);padding:1px 4px;border-radius:4px}
 .tools{display:flex;align-items:center;gap:8px}
 .icon-btn{
   width:38px;height:38px;border-radius:10px;border:1px solid var(--border);background:var(--surface);
@@ -379,6 +390,8 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
           <button class="active" data-view="todos">待办</button>
           <button data-view="notes">笔记清单</button>
           <button data-view="calendar">计划日程表</button>
+          <div class="nav-sep"></div>
+          <button type="button" class="nav-sync" id="navSyncBtn"><span class="sync-dot" id="navSyncDot"></span><span id="navSyncText">GitHub 同步</span></button>
         </nav>
       </div>
     </div>
@@ -541,6 +554,25 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
   </div>
 </div>
 
+<!-- GitHub 同步弹窗 -->
+<div class="modal-mask" id="syncModal">
+  <div class="modal">
+    <div class="modal-head"><h3>GitHub 同步</h3><button class="icon-btn" data-close="syncModal" style="width:30px;height:30px">✕</button></div>
+    <div class="modal-body">
+      <div class="sync-state" id="syncStateLine">未开启同步</div>
+      <div class="field"><label>GitHub 用户名</label><input type="text" id="ghUser" placeholder="例如 y3779963" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      <div class="field"><label>数据仓库名（建议私有）</label><input type="text" id="ghRepo" placeholder="例如 shouzhang-data" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+      <div class="field"><label>访问令牌（Fine-grained token）</label><input type="password" id="ghToken" placeholder="github_pat_..." autocomplete="off" spellcheck="false"></div>
+      <p class="sync-help">令牌只保存在这台设备的浏览器里，请只授予这一个仓库的 Contents 读写权限。数据保存在仓库的 <code>data.json</code>，每次修改后约 1 秒自动上传。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-danger btn-sm" id="ghDisconnectBtn" style="display:none;margin-right:auto">断开</button>
+      <button class="btn btn-ghost" id="ghSyncNowBtn" style="display:none">立即同步</button>
+      <button class="btn btn-primary" id="ghSaveBtn">保存并同步</button>
+    </div>
+  </div>
+</div>
+
 <div class="toast" id="toast"></div>
 
 <script>
@@ -568,11 +600,15 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
   function shortDate(s){const d=parseD(s);return `${d.getMonth()+1}月${d.getDate()}日`}
 
   let state = load();
+  const GH_KEY = 'handmade_todo_schedule_gh_v1';
+  let gh = loadGh();
+  let ghBusy = false, ghQueued = false, dirty = false, pushTimer = null;
+  let syncState = 'idle', syncErr = '';
   let currentView = 'todos';
   let filter = 'all';
   let filterTag = '';
   let sortBy = 'dateAsc';
-  let filterDate = '';
+  let filterDate = TODAY();
   let todoPageTag = '';
   let kw = '';
   let newTag = '工作';
@@ -586,9 +622,16 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
   function load(){
     try{
       const raw = localStorage.getItem(KEY);
-      if(raw){const d=JSON.parse(raw);if(Array.isArray(d.todos)&&Array.isArray(d.events))return d}
+      if(raw){const d=JSON.parse(raw);if(Array.isArray(d.todos)&&Array.isArray(d.events))return normalizeState(d)}
     }catch(e){}
-    return seed();
+    return normalizeState(seed());
+  }
+  function normalizeState(d){
+    return {
+      todos: Array.isArray(d&&d.todos)?d.todos:[],
+      events: Array.isArray(d&&d.events)?d.events:[],
+      updatedAt: (d&&d.updatedAt)||0
+    };
   }
   function seed(){
     const t = TODAY();
@@ -607,7 +650,11 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
       events:[]
     };
   }
-  function save(){try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){toast('本地存储不可用，改动可能无法保存')}}
+  function save(){
+    state.updatedAt=Date.now();
+    try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){toast('本地存储不可用，改动可能无法保存')}
+    dirty=true;schedulePush();
+  }
 
   let toastTimer;
   function toast(msg){const el=$('#toast');el.textContent=msg;el.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),2200)}
@@ -794,8 +841,17 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
       ${groups.get(k).map(noteRowHTML).join('')}
     </div>`).join('');
   }
+  function sortDateKeys(keys){
+    const today=TODAY(),asc=sortBy!=='dateDesc';
+    return keys.sort((a,b)=>{
+      if(a===today)return -1;
+      if(b===today)return 1;
+      if(!a)return 1;if(!b)return -1;
+      return asc?a.localeCompare(b):b.localeCompare(a);
+    });
+  }
   function renderDateSwitch(){
-    const dates=[...new Set(state.todos.map(t=>t.due).filter(Boolean))].sort((a,b)=>sortBy==='dateDesc'?b.localeCompare(a):a.localeCompare(b));
+    const dates=sortDateKeys([...new Set(state.todos.map(t=>t.due).filter(Boolean))]);
     if(filterDate && !dates.includes(filterDate))filterDate='';
     $('#dateSwitchLabel').textContent=filterDate?noteDateTitle(filterDate):'全部日期';
     $('#dateMenu').innerHTML=`<button type="button" class="${filterDate?'':'active'}" data-date="">全部日期</button>`+
@@ -824,11 +880,7 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
     }
     const groups=new Map();
     arr.forEach(t=>{const k=t.due||'';if(!groups.has(k))groups.set(k,[]);groups.get(k).push(t)});
-    const asc=sortBy==='dateAsc';
-    const keys=[...groups.keys()].sort((a,b)=>{
-      if(!a)return 1;if(!b)return -1;
-      return asc?a.localeCompare(b):b.localeCompare(a);
-    });
+    const keys=sortDateKeys([...groups.keys()]);
     const today=TODAY();
     $('#todoList').innerHTML=keys.map(k=>{
       const items=groups.get(k);
@@ -972,9 +1024,160 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
   }
   window.addEventListener('resize',fitTodoListHeight);
 
+  /* ----- GitHub 云同步 ----- */
+  function loadGh(){
+    try{const raw=localStorage.getItem(GH_KEY);if(raw){const c=JSON.parse(raw);if(c&&c.user&&c.repo&&c.token)return c}}catch(e){}
+    return null;
+  }
+  function persistGh(){
+    try{gh?localStorage.setItem(GH_KEY,JSON.stringify(gh)):localStorage.removeItem(GH_KEY)}catch(e){}
+  }
+  function b64enc(str){
+    const bytes=new TextEncoder().encode(str);let bin='';
+    for(let i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+  function b64dec(b64){
+    const bin=atob(String(b64||'').replace(/\s+/g,''));
+    const bytes=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+  function fmtTime(ts){
+    if(!ts)return '';
+    const d=new Date(ts);
+    return (d.getMonth()+1)+'月'+d.getDate()+'日 '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
+  }
+  function setSyncState(st,msg){
+    syncState=st;syncErr=msg||'';
+    const dot=$('#navSyncDot'),txt=$('#navSyncText'),line=$('#syncStateLine');
+    if(dot)dot.setAttribute('data-s',st==='idle'?'':st);
+    if(txt)txt.textContent=st==='error'?'同步失败':(st==='syncing'?'同步中…':'GitHub 同步');
+    if(line){
+      line.classList.toggle('err',st==='error');
+      if(st==='error')line.textContent='同步失败：'+(syncErr||'请检查网络或令牌');
+      else if(st==='syncing')line.textContent='正在同步…';
+      else if(st==='ok')line.textContent='已同步'+(gh&&gh.lastSyncAt?' · '+fmtTime(gh.lastSyncAt):'');
+      else line.textContent=gh?'已配置，尚未同步':'未开启同步';
+    }
+  }
+  function ghApi(path,opt){
+    opt=opt||{};
+    const headers={'Authorization':'Bearer '+gh.token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'};
+    if(opt.headers)Object.assign(headers,opt.headers);
+    return fetch('https://api.github.com/repos/'+encodeURIComponent(gh.user)+'/'+encodeURIComponent(gh.repo)+path,{method:opt.method||'GET',headers,body:opt.body,cache:'no-store'});
+  }
+  function ghErrText(res){
+    if(res.status===401)return '令牌无效（401）';
+    if(res.status===403)return '没有权限或被限流（403）';
+    if(res.status===404)return '仓库不存在或无权访问（404）';
+    return 'GitHub 返回 '+res.status;
+  }
+  async function ghPull(){
+    const res=await ghApi('/contents/data.json');
+    if(res.status===404)return {exists:false};
+    if(!res.ok)throw new Error(ghErrText(res));
+    const j=await res.json();
+    let data;
+    try{data=normalizeState(JSON.parse(b64dec(j.content)))}catch(e){throw new Error('云端 data.json 格式异常')}
+    return {exists:true,sha:j.sha,data};
+  }
+  async function ghPush(sha){
+    const body={message:'日程手账自动同步 '+new Date().toLocaleString('zh-CN'),content:b64enc(JSON.stringify(state))};
+    if(sha)body.sha=sha;
+    const res=await ghApi('/contents/data.json',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(res.status===409||res.status===422){const e=new Error('conflict');e.conflict=true;throw e}
+    if(!res.ok)throw new Error(ghErrText(res));
+  }
+  async function ghSyncOnce(){
+    const remote=await ghPull();
+    const localTs=state.updatedAt||0;
+    const remoteTs=remote.exists?remote.data.updatedAt||0:0;
+    if(remote.exists&&remoteTs>localTs+1){
+      state=remote.data;
+      try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){}
+      dirty=false;
+      render();
+      toast('已同步云端最新内容');
+      return;
+    }
+    if(!remote.exists&&!localTs){
+      state.updatedAt=Date.now();
+      try{localStorage.setItem(KEY,JSON.stringify(state))}catch(e){}
+    }
+    if(dirty||!remote.exists||JSON.stringify(remote.data)!==JSON.stringify(state)){
+      await ghPush(remote.exists?remote.sha:null);
+      dirty=false;
+    }
+  }
+  async function ghSync(){
+    if(!gh)return;
+    if(ghBusy){ghQueued=true;return}
+    ghBusy=true;
+    setSyncState('syncing');
+    try{
+      for(let attempt=0;attempt<2;attempt++){
+        try{await ghSyncOnce();break}
+        catch(err){if(err&&err.conflict&&attempt===0)continue;throw err}
+      }
+      gh.lastSyncAt=Date.now();persistGh();
+      setSyncState('ok');
+    }catch(err){
+      setSyncState('error',err&&err.message?err.message:(navigator.onLine?'同步出错':'网络不可用'));
+    }finally{
+      ghBusy=false;
+      if(ghQueued){ghQueued=false;ghSync()}
+    }
+  }
+  function schedulePush(){
+    if(!gh)return;
+    clearTimeout(pushTimer);
+    pushTimer=setTimeout(()=>{ghSync()},1200);
+  }
+  function syncModalUi(){
+    const on=!!gh;
+    $('#ghSyncNowBtn').style.display=on?'inline-flex':'none';
+    $('#ghDisconnectBtn').style.display=on?'inline-flex':'none';
+    $('#ghSaveBtn').textContent=on?'保存并验证':'保存并同步';
+  }
+  function openSyncModal(){
+    closeSwitch();
+    $('#ghUser').value=gh?gh.user:'';
+    $('#ghRepo').value=gh?gh.repo:'';
+    $('#ghToken').value=gh?gh.token:'';
+    syncModalUi();
+    setSyncState(syncState,syncErr);
+    $('#syncModal').classList.add('open');
+  }
+  $('#navSyncBtn').addEventListener('click',e=>{e.stopPropagation();openSyncModal()});
+  $('#ghSaveBtn').addEventListener('click',async()=>{
+    const user=$('#ghUser').value.trim(),repo=$('#ghRepo').value.trim(),token=$('#ghToken').value.trim();
+    if(!user||!repo||!token){toast('用户名、仓库名、令牌都要填');return}
+    gh={user,repo,token,lastSyncAt:(gh&&gh.lastSyncAt)||0};
+    persistGh();
+    syncModalUi();
+    setSyncState('idle');
+    await ghSync();
+    if(syncState==='ok'){closeModal('syncModal');toast('GitHub 同步已开启')}
+    else toast('同步失败，请看弹窗提示');
+  });
+  $('#ghSyncNowBtn').addEventListener('click',()=>{ghSync();});
+  $('#ghDisconnectBtn').addEventListener('click',()=>{
+    if(!confirm('断开 GitHub 同步？云端数据会保留，这台设备不再自动同步。'))return;
+    gh=null;persistGh();dirty=false;clearTimeout(pushTimer);
+    $('#ghUser').value='';$('#ghRepo').value='';$('#ghToken').value='';
+    syncModalUi();setSyncState('idle');
+    closeModal('syncModal');toast('已断开 GitHub 同步');
+  });
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&gh&&!ghBusy)ghSync()});
+  window.addEventListener('online',()=>{if(gh)ghSync()});
+
   function render(){renderDateSwitch();syncTodoTagSwitch();renderTodoCards();renderNotes();renderCalendar();fitTodoListHeight()}
 
+  setSyncState('idle');
   render();
+  if(gh)setTimeout(()=>{if(!ghBusy)ghSync()},400);
+  if(navigator.storage&&navigator.storage.persist){navigator.storage.persist().catch(function(){})}
 })();
 </script>
 

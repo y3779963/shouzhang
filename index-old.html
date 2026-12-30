@@ -805,7 +805,7 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
   function noteDateTitle(s){
     if(!s)return '未设日期';
     const d=parseD(s);
-    return `${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日(周${WEEK[d.getDay()]})`;
+    return `${d.getFullYear()}年${d.getMonth()+1}月${d.getDate()}日 星期${WEEK[d.getDay()]}`;
   }
   function noteRowHTML(t){
     const overdue=!t.done&&t.due&&t.due<TODAY();
@@ -842,12 +842,9 @@ kbd{background:var(--surface);border:1px solid var(--border);border-radius:5px;p
     </div>`).join('');
   }
   function sortDateKeys(keys){
-    const today=TODAY(),asc=sortBy!=='dateDesc';
     return keys.sort((a,b)=>{
-      if(a===today)return -1;
-      if(b===today)return 1;
       if(!a)return 1;if(!b)return -1;
-      return asc?a.localeCompare(b):b.localeCompare(a);
+      return b.localeCompare(a);
     });
   }
   function renderDateSwitch(){
